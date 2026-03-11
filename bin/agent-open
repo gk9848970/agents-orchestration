@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# agent-open: Open an agent's worktree in Cursor
+
+AGENTS_DIR="$HOME/.agents"
+METADATA_DIR="$AGENTS_DIR/metadata"
+
+show_help() {
+    cat << EOF
+Usage: agent-open <session-id>
+
+Open an agent's worktree directory in Cursor editor.
+
+Arguments:
+    session-id         The session ID of the agent
+
+Examples:
+    agent-open drive-agent-1708534821
+
+Options:
+    -h, --help         Show this help message
+
+Note:
+    You can work on the same files as the agent simultaneously.
+    Be careful not to create merge conflicts!
+EOF
+}
+
+# Parse arguments
+if [[ $# -eq 0 ]] || [[ "${1:-}" == "-h" ]] || [[ "${1:-}" == "--help" ]]; then
+    show_help
+    exit 0
+fi
+
+SESSION_ID="$1"
+
+# Check if metadata exists
+METADATA_FILE="$METADATA_DIR/$SESSION_ID.json"
+if [[ ! -f "$METADATA_FILE" ]]; then
+    echo "Error: Agent '$SESSION_ID' not found" >&2
+    echo "" >&2
+    echo "Available agents:" >&2
+    agent-list
+    exit 1
+fi
+
+# Read worktree path from metadata
+WORKTREE_PATH=$(grep '"worktree_path"' "$METADATA_FILE" | sed 's/.*: *"\(.*\)".*/\1/')
+REPO_NAME=$(grep '"repo_name"' "$METADATA_FILE" | sed 's/.*: *"\(.*\)".*/\1/')
+BRANCH=$(grep '"branch"' "$METADATA_FILE" | sed 's/.*: *"\(.*\)".*/\1/')
+
+# Verify worktree exists
+if [[ ! -d "$WORKTREE_PATH" ]]; then
+    echo "Error: Worktree not found at: $WORKTREE_PATH" >&2
+    echo "The agent may have been killed or the worktree removed." >&2
+    exit 1
+fi
+
+echo "Opening agent worktree in Cursor..."
+echo "  Session:  $SESSION_ID"
+echo "  Repo:     $REPO_NAME"
+echo "  Branch:   $BRANCH"
+echo "  Path:     $WORKTREE_PATH"
+echo ""
+
+# Open in Cursor
+open -a 'Cursor' "$WORKTREE_PATH"
+
+echo "✓ Opened in Cursor!"
+echo ""
+echo "Tips:"
+echo "  - The agent is working in this same directory"
+echo "  - You can edit files while the agent works"
+echo "  - Changes are immediately visible to both you and the agent"
+echo "  - Use 'git status' to see what the agent has changed"

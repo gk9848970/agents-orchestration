@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# agent-list: Show all running AI agents with status
+
+AGENTS_DIR="$HOME/.agents"
+METADATA_DIR="$AGENTS_DIR/metadata"
+
+show_help() {
+    cat << EOF
+Usage: agent-list [options]
+
+Show all running AI agents with their status.
+
+Options:
+    -h, --help         Show this help message
+    -v, --verbose      Show detailed information
+
+Examples:
+    agent-list
+    agent-list -v
+EOF
+}
+
+# Parse arguments
+VERBOSE=false
+if [[ "${1:-}" == "-h" ]] || [[ "${1:-}" == "--help" ]]; then
+    show_help
+    exit 0
+elif [[ "${1:-}" == "-v" ]] || [[ "${1:-}" == "--verbose" ]]; then
+    VERBOSE=true
+fi
+
+# Function to calculate time difference in human-readable format
+time_diff() {
+    local start_time="$1"
+    local current_time=$(date +%s)
+
+    # Convert ISO 8601 to epoch (handle both Linux and macOS)
+    if date --version >/dev/null 2>&1; then
+        # GNU date (Linux)
+        start_epoch=$(date -d "$start_time" +%s 2>/dev/null || echo "$current_time")
+    else
+        # BSD date (macOS)
+        start_epoch=$(date -j -f "%Y-%m-%dT%H:%M:%SZ" "$start_time" +%s 2>/dev/null || echo "$current_time")
+    fi
+
+    local diff=$((current_time - start_epoch))
+
+    if [[ $diff -lt 60 ]]; then
+        echo "${diff}s"
+    elif [[ $diff -lt 3600 ]]; then
+        echo "$((diff / 60))m"
+    elif [[ $diff -lt 86400 ]]; then
+        local hours=$((diff / 3600))
+        local mins=$(((diff % 3600) / 60))
+        echo "${hours}h ${mins}m"
+    else
+        local days=$((diff / 86400))
+        local hours=$(((diff % 86400) / 3600))
+        echo "${days}d ${hours}h"
+    fi
+}
+
+# Get all tmux sessions matching pattern
+SESSIONS=$(tmux list-sessions -F "#{session_name}" 2>/dev/null | grep -E ".*-agent-[0-9]+$" || true)
+
+if [[ -z "$SESSIONS" ]]; then
+    echo "No running agents found."
+    echo ""
+    echo "Spawn a new agent with: agent-spawn <repo> [branch] [task] [--from=<base>]"
+    exit 0
+fi
+
+# Print header
+printf "%-25s %-15s %-25s %-12s %-8s\n" "AGENT ID" "REPO" "BRANCH" "STATUS" "UPTIME"
+printf "%-25s %-15s %-25s %-12s %-8s\n" "-------------------------" "---------------" "-------------------------" "------------" "--------"
+
+# Iterate through sessions
+while IFS= read -r session; do
+    # Check if metadata file exists
+    METADATA_FILE="$METADATA_DIR/$session.json"
+
+    if [[ ! -f "$METADATA_FILE" ]]; then
+        printf "%-25s %-15s %-25s %-12s %-8s\n" "$session" "unknown" "unknown" "no metadata" "-"
+        continue
+    fi
+
+    # Check if tmux session is actually running
+    if ! tmux has-session -t "$session" 2>/dev/null; then
+        printf "%-25s %-15s %-25s %-12s %-8s\n" "$session" "unknown" "unknown" "stale" "-"
+        continue
+    fi
+
+    # Parse metadata using grep and sed (portable approach)
+    REPO_NAME=$(grep '"repo_name"' "$METADATA_FILE" | sed 's/.*: *"\(.*\)".*/\1/')
+    BRANCH=$(grep '"branch"' "$METADATA_FILE" | sed 's/.*: *"\(.*\)".*/\1/')
+    STATUS=$(grep '"status"' "$METADATA_FILE" | sed 's/.*: *"\(.*\)".*/\1/')
+    SPAWNED_AT=$(grep '"spawned_at"' "$METADATA_FILE" | sed 's/.*: *"\(.*\)".*/\1/')
+    TASK_DESC=$(grep '"task_description"' "$METADATA_FILE" | sed 's/.*: *"\(.*\)".*/\1/')
+
+    # Calculate uptime
+    UPTIME=$(time_diff "$SPAWNED_AT")
+
+    # Truncate long branch names
+    if [[ ${#BRANCH} -gt 24 ]]; then
+        BRANCH="${BRANCH:0:21}..."
+    fi
+
+    printf "%-25s %-15s %-25s %-12s %-8s\n" "$session" "$REPO_NAME" "$BRANCH" "$STATUS" "$UPTIME"
+
+    # Show task description in verbose mode
+    if [[ "$VERBOSE" == true ]]; then
+        echo "  Task: $TASK_DESC"
+    fi
+done <<< "$SESSIONS"
+
+echo ""
+echo "Commands:"
+echo "  Attach to agent:    agent-attach <session-id>"
+echo "  Open in Cursor:     agent-open <session-id>"
+echo "  Kill agent:         agent-kill <session-id>"
+echo "  Fetch PR comments:  agent-gh-resolve <pr-number> [session-id]"
+echo "  Spawn new agent:    agent-spawn <repo> [branch] [task] [--from=<base>]"

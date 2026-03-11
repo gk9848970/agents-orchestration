@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# agent-attach: Attach to an existing AI agent's tmux session
+
+AGENTS_DIR="$HOME/.agents"
+METADATA_DIR="$AGENTS_DIR/metadata"
+
+show_help() {
+    cat << EOF
+Usage: agent-attach <session-id>
+
+Attach to an existing AI agent's tmux session.
+
+Arguments:
+    session-id         The session ID of the agent to attach to
+
+Examples:
+    agent-attach drive-agent-1708534821
+
+Options:
+    -h, --help         Show this help message
+
+Detaching:
+    Press Ctrl+b d to detach from the session without killing it
+EOF
+}
+
+# Parse arguments
+if [[ $# -eq 0 ]] || [[ "${1:-}" == "-h" ]] || [[ "${1:-}" == "--help" ]]; then
+    show_help
+    exit 0
+fi
+
+SESSION_ID="$1"
+
+# Check if session exists
+if ! tmux has-session -t "$SESSION_ID" 2>/dev/null; then
+    echo "Error: Session '$SESSION_ID' not found" >&2
+    echo "" >&2
+    echo "Available agents:" >&2
+    agent-list
+    exit 1
+fi
+
+# Check if metadata exists (optional, just for info)
+METADATA_FILE="$METADATA_DIR/$SESSION_ID.json"
+if [[ -f "$METADATA_FILE" ]]; then
+    REPO_NAME=$(grep '"repo_name"' "$METADATA_FILE" | sed 's/.*: *"\(.*\)".*/\1/')
+    BRANCH=$(grep '"branch"' "$METADATA_FILE" | sed 's/.*: *"\(.*\)".*/\1/')
+    echo "Attaching to agent: $SESSION_ID"
+    echo "  Repo: $REPO_NAME"
+    echo "  Branch: $BRANCH"
+    echo ""
+    echo "Press Ctrl+b d to detach"
+    echo ""
+    sleep 1
+fi
+
+# Attach to session
+exec tmux attach-session -t "$SESSION_ID"

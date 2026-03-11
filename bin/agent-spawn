@@ -1,0 +1,201 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# agent-spawn: Create and launch a new AI agent in a git worktree with tmux
+
+AGENTS_DIR="$HOME/.agents"
+METADATA_DIR="$AGENTS_DIR/metadata"
+WORKTREES_DIR="$AGENTS_DIR/worktrees"
+LOGS_DIR="$AGENTS_DIR/logs"
+
+show_help() {
+    cat << EOF
+Usage: agent-spawn <repo-path> [branch-name] [task-description] [--from=<base-branch>]
+
+Create and launch a new AI agent in a git worktree with tmux.
+
+Arguments:
+    repo-path           Path to the git repository (required)
+    branch-name         Branch name to checkout/create (optional, generates if not provided)
+    task-description    Description of the task for this agent (optional)
+
+Options:
+    -h, --help              Show this help message
+    --from=<base-branch>    Base branch to create new branch from (default: current HEAD)
+
+Examples:
+    # Auto-generate branch from current HEAD
+    agent-spawn ~/Desktop/drivetrain/drive
+
+    # Create specific branch from current HEAD
+    agent-spawn ~/Desktop/drivetrain/drive feature/new-feature
+
+    # With task description
+    agent-spawn ~/Desktop/drivetrain/drive feature/auth "Implement OAuth login"
+
+    # Create from specific base branch (main)
+    agent-spawn ~/Desktop/drivetrain/drive feature/auth "Add OAuth" --from=main
+
+    # Create from develop branch
+    agent-spawn ~/Desktop/drivetrain/drive feature/new-feature "New feature" --from=develop
+
+Environment:
+    AGENTS_DIR         Base directory for agents (default: ~/.agents)
+EOF
+}
+
+# Parse arguments
+if [[ $# -eq 0 ]] || [[ "${1:-}" == "-h" ]] || [[ "${1:-}" == "--help" ]]; then
+    show_help
+    exit 0
+fi
+
+REPO_PATH="${1:-}"
+BRANCH_NAME="${2:-}"
+TASK_DESC="${3:-No description provided}"
+BASE_BRANCH=""
+
+# Check for --from flag in any position
+for arg in "$@"; do
+    if [[ "$arg" =~ ^--from=(.+)$ ]]; then
+        BASE_BRANCH="${BASH_REMATCH[1]}"
+    fi
+done
+
+# Validate repo path
+if [[ ! -d "$REPO_PATH" ]]; then
+    echo "Error: Repository path does not exist: $REPO_PATH" >&2
+    exit 1
+fi
+
+if [[ ! -d "$REPO_PATH/.git" ]]; then
+    echo "Error: Not a git repository: $REPO_PATH" >&2
+    exit 1
+fi
+
+# Get absolute path
+REPO_PATH=$(cd "$REPO_PATH" && pwd)
+
+# Extract repo name from path
+REPO_NAME=$(basename "$REPO_PATH")
+
+# Generate branch name if not provided
+if [[ -z "$BRANCH_NAME" ]]; then
+    TIMESTAMP=$(date +%s)
+    BRANCH_NAME="agent/task-$TIMESTAMP"
+fi
+
+# Find next available agent number for this repo
+REPO_WORKTREES_DIR="$WORKTREES_DIR/$REPO_NAME"
+AGENT_NUM=1
+if [[ -d "$REPO_WORKTREES_DIR" ]]; then
+    while [[ -d "$REPO_WORKTREES_DIR/agent-$AGENT_NUM" ]]; do
+        AGENT_NUM=$((AGENT_NUM + 1))
+    done
+fi
+
+# Create worktree directory
+WORKTREE_PATH="$REPO_WORKTREES_DIR/agent-$AGENT_NUM"
+mkdir -p "$(dirname "$WORKTREE_PATH")"
+
+# Generate unique session ID
+SESSION_ID="$REPO_NAME-agent-$(date +%s)"
+
+# Create git worktree
+echo "Creating git worktree..."
+cd "$REPO_PATH"
+
+# Check if branch exists
+if git rev-parse --verify "$BRANCH_NAME" >/dev/null 2>&1; then
+    echo "Checking out existing branch: $BRANCH_NAME"
+    git worktree add "$WORKTREE_PATH" "$BRANCH_NAME"
+else
+    if [[ -n "$BASE_BRANCH" ]]; then
+        # Check if base branch exists locally
+        if ! git rev-parse --verify "$BASE_BRANCH" >/dev/null 2>&1; then
+            # Try to find it in remote
+            echo "Base branch '$BASE_BRANCH' not found locally, checking remote..."
+
+            # Fetch from remote
+            git fetch origin "$BASE_BRANCH:$BASE_BRANCH" 2>/dev/null || \
+            git fetch origin "$BASE_BRANCH" 2>/dev/null || {
+                echo "Error: Base branch '$BASE_BRANCH' does not exist locally or on remote" >&2
+                echo "Available remote branches:" >&2
+                git branch -r | head -10 >&2
+                exit 1
+            }
+
+            echo "✓ Fetched '$BASE_BRANCH' from remote"
+        fi
+
+        echo "Creating new branch: $BRANCH_NAME (from $BASE_BRANCH)"
+        git worktree add -b "$BRANCH_NAME" "$WORKTREE_PATH" "$BASE_BRANCH"
+    else
+        echo "Creating new branch: $BRANCH_NAME"
+        git worktree add -b "$BRANCH_NAME" "$WORKTREE_PATH"
+    fi
+fi
+
+# Copy environment files from main repo to worktree
+echo "Copying environment files..."
+ENV_FILES_COPIED=0
+
+for env_file in .env .env.local .env.development .env.production .env.test .env.*.local; do
+    if [[ -f "$REPO_PATH/$env_file" ]]; then
+        cp "$REPO_PATH/$env_file" "$WORKTREE_PATH/$env_file"
+        echo "  ✓ Copied $env_file"
+        ENV_FILES_COPIED=$((ENV_FILES_COPIED + 1))
+    fi
+done
+
+if [[ $ENV_FILES_COPIED -eq 0 ]]; then
+    echo "  (No .env files found in main repo)"
+fi
+
+# Create metadata file
+METADATA_FILE="$METADATA_DIR/$SESSION_ID.json"
+SPAWNED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+
+cat > "$METADATA_FILE" << EOF
+{
+  "session_id": "$SESSION_ID",
+  "repo_name": "$REPO_NAME",
+  "repo_path": "$REPO_PATH",
+  "worktree_path": "$WORKTREE_PATH",
+  "branch": "$BRANCH_NAME",
+  "task_description": "$TASK_DESC",
+  "spawned_at": "$SPAWNED_AT",
+  "status": "running",
+  "last_activity": "$SPAWNED_AT",
+  "agent_number": $AGENT_NUM
+}
+EOF
+
+# Create tmux session
+echo "Launching tmux session with Claude Code..."
+tmux new-session -d -s "$SESSION_ID" -c "$WORKTREE_PATH"
+
+# Start logging
+tmux pipe-pane -t "$SESSION_ID" "cat > '$LOGS_DIR/$SESSION_ID.log'"
+
+# Send claude command to the session
+tmux send-keys -t "$SESSION_ID" "claude" C-m
+
+# Print success message
+cat << EOF
+
+✓ Agent spawned successfully!
+
+  Session ID:    $SESSION_ID
+  Repo:          $REPO_NAME
+  Branch:        $BRANCH_NAME
+  Worktree:      $WORKTREE_PATH
+  Agent Number:  $AGENT_NUM
+  Task:          $TASK_DESC
+
+Commands:
+  Attach:        agent-attach $SESSION_ID
+  List all:      agent-list
+  Kill agent:    agent-kill $SESSION_ID
+
+EOF

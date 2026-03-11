@@ -1,0 +1,227 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# agent-gh-resolve: Fetch GitHub PR comments and send to running agent
+
+show_help() {
+    cat << EOF
+Usage: agent-gh-resolve <pr-url-or-number> [session-id]
+
+Fetch unresolved GitHub PR comments and send them to a running agent.
+
+Arguments:
+    pr-url-or-number   GitHub PR URL or PR number (e.g., 123)
+    session-id         Agent session ID (auto-detected if run from within agent)
+
+Examples:
+    # From within an agent session (after attaching):
+    agent-gh-resolve 123
+
+    # From outside, send to specific agent:
+    agent-gh-resolve 123 drive-agent-1708534821
+
+    # With full PR URL:
+    agent-gh-resolve https://github.com/owner/repo/pull/123
+
+What it does:
+    1. Fetches all unresolved review comments from the PR
+    2. Formats them in a readable way
+    3. Sends them to the running agent
+    4. Agent can then read and address each comment
+
+Options:
+    -h, --help         Show this help message
+
+Requirements:
+    - GitHub CLI (gh) must be installed and authenticated
+    - An agent must be running
+EOF
+}
+
+# Parse arguments
+if [[ $# -eq 0 ]] || [[ "${1:-}" == "-h" ]] || [[ "${1:-}" == "--help" ]]; then
+    show_help
+    exit 0
+fi
+
+PR_INPUT="$1"
+SESSION_ID="${2:-}"
+
+# Verify gh is installed
+if ! command -v gh >/dev/null 2>&1; then
+    echo "Error: GitHub CLI (gh) is not installed" >&2
+    echo "Install with: brew install gh" >&2
+    exit 1
+fi
+
+# Verify gh is authenticated
+if ! gh auth status >/dev/null 2>&1; then
+    echo "Error: GitHub CLI is not authenticated" >&2
+    echo "Run: gh auth login" >&2
+    exit 1
+fi
+
+# Auto-detect session if running from within tmux
+if [[ -z "$SESSION_ID" ]] && [[ -n "${TMUX:-}" ]]; then
+    SESSION_ID=$(tmux display-message -p '#S')
+    echo "Detected current session: $SESSION_ID"
+fi
+
+# Extract PR number from URL or use directly
+if [[ "$PR_INPUT" =~ ^https://github.com/([^/]+)/([^/]+)/pull/([0-9]+) ]]; then
+    OWNER="${BASH_REMATCH[1]}"
+    REPO="${BASH_REMATCH[2]}"
+    PR_NUMBER="${BASH_REMATCH[3]}"
+    OWNER_REPO="$OWNER/$REPO"
+elif [[ "$PR_INPUT" =~ ^[0-9]+$ ]]; then
+    PR_NUMBER="$PR_INPUT"
+
+    # Try to get repo from agent metadata if session ID provided
+    if [[ -n "$SESSION_ID" ]]; then
+        METADATA_FILE="$HOME/.agents/metadata/$SESSION_ID.json"
+        if [[ -f "$METADATA_FILE" ]]; then
+            REPO_PATH=$(grep '"repo_path"' "$METADATA_FILE" | sed 's/.*: *"\(.*\)".*/\1/')
+            if [[ -n "$REPO_PATH" ]] && [[ -d "$REPO_PATH" ]]; then
+                OWNER_REPO=$(cd "$REPO_PATH" && gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null || echo "")
+            fi
+        fi
+    fi
+
+    # Fallback: try current directory
+    if [[ -z "${OWNER_REPO:-}" ]]; then
+        OWNER_REPO=$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null || {
+            echo "Error: Cannot detect repository" >&2
+            echo "" >&2
+            echo "Solutions:" >&2
+            echo "  1. Use full PR URL: agent-gh-resolve https://github.com/owner/repo/pull/123" >&2
+            echo "  2. Run from within the repository directory" >&2
+            echo "  3. Make sure the agent's repository is accessible" >&2
+            exit 1
+        })
+    fi
+else
+    echo "Error: Invalid PR format. Use PR number (123) or URL" >&2
+    exit 1
+fi
+
+echo "Fetching PR #$PR_NUMBER from $OWNER_REPO..."
+echo ""
+
+# Get PR details
+PR_DATA=$(gh api "repos/$OWNER_REPO/pulls/$PR_NUMBER" 2>/dev/null || {
+    echo "Error: Could not fetch PR #$PR_NUMBER from $OWNER_REPO" >&2
+    exit 1
+})
+
+PR_TITLE=$(echo "$PR_DATA" | grep -o '"title":"[^"]*"' | sed 's/"title":"\(.*\)"/\1/' | head -1)
+PR_BRANCH=$(echo "$PR_DATA" | grep -o '"head":{"label":"[^"]*:[^"]*"' | sed 's/.*:"\([^"]*\)"/\1/' | head -1)
+PR_URL="https://github.com/$OWNER_REPO/pull/$PR_NUMBER"
+
+# Fetch review comments
+COMMENTS=$(gh api "repos/$OWNER_REPO/pulls/$PR_NUMBER/comments" 2>/dev/null || echo "[]")
+
+# Count comments
+COMMENT_COUNT=$(echo "$COMMENTS" | grep -c '"id":' || echo "0")
+
+if [[ "$COMMENT_COUNT" -eq 0 ]]; then
+    echo "✓ No unresolved review comments found!"
+    echo ""
+    echo "PR #$PR_NUMBER looks good - no comments to address."
+    exit 0
+fi
+
+# Format output for the agent
+OUTPUT=$(cat << EOF
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+📋 GITHUB PR REVIEW COMMENTS
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+PR #$PR_NUMBER: $PR_TITLE
+Branch: $PR_BRANCH
+URL: $PR_URL
+
+Found $COMMENT_COUNT unresolved comment(s) to address:
+
+EOF
+)
+
+# Parse each comment
+COMMENT_NUM=1
+echo "$COMMENTS" | grep -o '{[^}]*"id":[^}]*}' | while IFS= read -r comment; do
+    FILE=$(echo "$comment" | grep -o '"path":"[^"]*"' | sed 's/"path":"\(.*\)"/\1/' || echo "General")
+    LINE=$(echo "$comment" | grep -o '"line":[0-9]*' | sed 's/"line"://' || echo "")
+    BODY=$(echo "$comment" | grep -o '"body":"[^"]*"' | sed 's/"body":"\(.*\)"/\1/' | sed 's/\\n/\n    /g')
+    USER=$(echo "$comment" | grep -o '"login":"[^"]*"' | sed 's/"login":"\(.*\)"/\1/' || echo "Unknown")
+
+    LINE_INFO=""
+    if [[ -n "$LINE" ]]; then
+        LINE_INFO=":$LINE"
+    fi
+
+    cat << COMMENT_EOF
+
+─────────────────────────────────────────────────────────
+Comment #$COMMENT_NUM
+
+📁 File: $FILE$LINE_INFO
+👤 Reviewer: @$USER
+
+💬 Comment:
+    $BODY
+
+COMMENT_EOF
+
+    COMMENT_NUM=$((COMMENT_NUM + 1))
+done >> /tmp/gh-comments-$$.txt
+
+cat >> /tmp/gh-comments-$$.txt << EOF
+
+─────────────────────────────────────────────────────────
+
+🎯 TASK: Please address each comment above by:
+   1. Making the necessary code changes
+   2. Running relevant tests
+   3. Ensuring changes align with reviewer feedback
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+EOF
+
+# Display or send to agent
+if [[ -n "$SESSION_ID" ]]; then
+    # Check if session exists
+    if tmux has-session -t "$SESSION_ID" 2>/dev/null; then
+        echo "Sending comments to agent: $SESSION_ID"
+        echo ""
+
+        # Show preview
+        head -30 /tmp/gh-comments-$$.txt
+        echo "..."
+        echo ""
+
+        # Send to tmux session
+        tmux send-keys -t "$SESSION_ID" "cat /tmp/gh-comments-$$.txt" C-m
+
+        echo "✓ Comments sent to agent!"
+        echo ""
+        echo "The agent can now see all $COMMENT_COUNT comments."
+        echo ""
+        echo "Attach to review: agent-attach $SESSION_ID"
+    else
+        echo "Error: Session '$SESSION_ID' not found" >&2
+        echo ""
+        echo "Available agents:"
+        agent-list
+        exit 1
+    fi
+else
+    # Not in a session and no session specified - just display
+    cat /tmp/gh-comments-$$.txt
+    echo ""
+    echo "No agent session specified."
+    echo "Run from within an agent or specify: agent-gh-resolve $PR_NUMBER <session-id>"
+fi
+
+# Cleanup
+rm -f /tmp/gh-comments-$$.txt

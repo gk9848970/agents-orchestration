@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# agent-kill: Stop an AI agent and cleanup resources
+
+AGENTS_DIR="$HOME/.agents"
+METADATA_DIR="$AGENTS_DIR/metadata"
+METADATA_ARCHIVE_DIR="$METADATA_DIR/archive"
+LOGS_DIR="$AGENTS_DIR/logs"
+LOGS_ARCHIVE_DIR="$LOGS_DIR/archive"
+
+show_help() {
+    cat << EOF
+Usage: agent-kill <session-id> [options]
+
+Stop an AI agent, cleanup worktree, and archive metadata.
+
+Arguments:
+    session-id         The session ID of the agent to kill
+
+Options:
+    -f, --force        Force kill even with uncommitted changes
+    -h, --help         Show this help message
+
+Examples:
+    agent-kill drive-agent-1708534821
+    agent-kill drive-agent-1708534821 --force
+
+Safety:
+    This command will warn you if there are uncommitted changes in the worktree.
+    Use --force to bypass this warning and proceed with cleanup.
+EOF
+}
+
+# Parse arguments
+if [[ $# -eq 0 ]] || [[ "${1:-}" == "-h" ]] || [[ "${1:-}" == "--help" ]]; then
+    show_help
+    exit 0
+fi
+
+SESSION_ID="$1"
+FORCE=false
+
+if [[ "${2:-}" == "-f" ]] || [[ "${2:-}" == "--force" ]]; then
+    FORCE=true
+fi
+
+# Check if metadata exists
+METADATA_FILE="$METADATA_DIR/$SESSION_ID.json"
+if [[ ! -f "$METADATA_FILE" ]]; then
+    echo "Error: Metadata file not found for session '$SESSION_ID'" >&2
+    echo "" >&2
+    echo "Available agents:" >&2
+    agent-list
+    exit 1
+fi
+
+# Read metadata
+REPO_PATH=$(grep '"repo_path"' "$METADATA_FILE" | sed 's/.*: *"\(.*\)".*/\1/')
+WORKTREE_PATH=$(grep '"worktree_path"' "$METADATA_FILE" | sed 's/.*: *"\(.*\)".*/\1/')
+BRANCH=$(grep '"branch"' "$METADATA_FILE" | sed 's/.*: *"\(.*\)".*/\1/')
+REPO_NAME=$(grep '"repo_name"' "$METADATA_FILE" | sed 's/.*: *"\(.*\)".*/\1/')
+
+echo "Killing agent: $SESSION_ID"
+echo "  Repo: $REPO_NAME"
+echo "  Branch: $BRANCH"
+echo "  Worktree: $WORKTREE_PATH"
+echo ""
+
+# Check for uncommitted changes
+if [[ -d "$WORKTREE_PATH" ]]; then
+    cd "$WORKTREE_PATH"
+
+    # Check for uncommitted changes
+    if ! git diff-index --quiet HEAD -- 2>/dev/null || [[ -n "$(git ls-files --others --exclude-standard)" ]]; then
+        echo "⚠️  WARNING: Uncommitted changes detected in worktree!" >&2
+        echo "" >&2
+
+        if [[ "$FORCE" != true ]]; then
+            echo "Changes found:" >&2
+            git status --short 2>/dev/null || true
+            echo "" >&2
+            echo "To proceed anyway, use: agent-kill $SESSION_ID --force" >&2
+            exit 1
+        else
+            echo "Proceeding with --force flag (changes will be lost)" >&2
+            echo "" >&2
+        fi
+    fi
+fi
+
+# Kill tmux session if it exists
+if tmux has-session -t "$SESSION_ID" 2>/dev/null; then
+    echo "Killing tmux session..."
+    tmux kill-session -t "$SESSION_ID"
+else
+    echo "Tmux session not found (may have already exited)"
+fi
+
+# Remove git worktree
+if [[ -d "$WORKTREE_PATH" ]]; then
+    echo "Removing git worktree..."
+    cd "$REPO_PATH"
+    git worktree remove "$WORKTREE_PATH" --force
+else
+    echo "Worktree not found (may have already been removed)"
+fi
+
+# Archive metadata
+echo "Archiving metadata..."
+mkdir -p "$METADATA_ARCHIVE_DIR"
+ARCHIVED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+
+# Add archived_at field to metadata (using sed for reliability with special characters)
+sed "s/}$/,\n  \"archived_at\": \"$ARCHIVED_AT\"\n}/" "$METADATA_FILE" > "$METADATA_ARCHIVE_DIR/$SESSION_ID.json"
+
+rm "$METADATA_FILE"
+
+# Archive logs if they exist
+LOG_FILE="$LOGS_DIR/$SESSION_ID.log"
+if [[ -f "$LOG_FILE" ]]; then
+    echo "Archiving logs..."
+    mkdir -p "$LOGS_ARCHIVE_DIR"
+    mv "$LOG_FILE" "$LOGS_ARCHIVE_DIR/$SESSION_ID.log"
+fi
+
+echo ""
+echo "✓ Agent killed successfully"
+echo ""
+echo "Archived files:"
+echo "  Metadata: $METADATA_ARCHIVE_DIR/$SESSION_ID.json"
+if [[ -f "$LOGS_ARCHIVE_DIR/$SESSION_ID.log" ]]; then
+    echo "  Logs: $LOGS_ARCHIVE_DIR/$SESSION_ID.log"
+fi
